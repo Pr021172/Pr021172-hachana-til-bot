@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: hachana-til-bot
+    runtime: node
+    buildCommand: npm install
+    startCommand: node index.js
+    envVars:
+      - key: GREEN_API_HOST
+        value: https://7107.api.greenapi.com
+      - key: GREEN_API_INSTANCE
+        sync: false
+      - key: GREEN_API_TOKEN
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: claude-haiku-4-5
+      - key: DATABASE_PATH
+        value: data/conversations.db
+      - key: MAX_HISTORY
+        value: "20"
