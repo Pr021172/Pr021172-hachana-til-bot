@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { Low } from 'lowdb';
 import { JSONFile } from 'lowdb/node';
 import express from 'express';
+import cron from 'node-cron';
 import { readFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -19,11 +20,13 @@ const LLM_MODEL          = process.env.LLM_MODEL          || 'claude-haiku-4-5';
 const DB_PATH            = process.env.DATABASE_PATH      || 'data/conversations.json';
 const MAX_HISTORY        = parseInt(process.env.MAX_HISTORY || '20', 10);
 const SPEC               = JSON.parse(readFileSync(join(__dir, 'spec.json'), 'utf-8'));
+const LANDING_PAGE       = 'https://hachana-til-landing.vercel.app';
 
 // ── Database ──────────────────────────────────────────────────────────────────
 mkdirSync(dirname(DB_PATH), { recursive: true });
-const db = new Low(new JSONFile(DB_PATH), { conversations: [], processed: [], leads: [] });
+const db = new Low(new JSONFile(DB_PATH), { conversations: [], processed: [], leads: [], reminders: [] });
 await db.read();
+if (!db.data.reminders) { db.data.reminders = []; await db.write(); }
 
 function isProcessed(id) { return db.data.processed.includes(id); }
 function markProcessed(id) { db.data.processed.push(id); db.write(); }
@@ -35,8 +38,11 @@ function getHistory(chatId) {
   return db.data.conversations.filter(r => r.chatId === chatId)
     .slice(-MAX_HISTORY).map(r => ({ role: r.role, content: r.content }));
 }
-function saveLead(chatId, name, phone, interestLevel, planInterest) {
-  db.data.leads.push({ chatId, name, phone, interestLevel, planInterest, ts: new Date().toISOString() });
+function saveLead(chatId, name, phone, interestLevel, planInterest, notes = '') {
+  const idx = db.data.leads.findIndex(l => l.chatId === chatId);
+  const lead = { chatId, name, phone, interestLevel, planInterest, notes, ts: new Date().toISOString() };
+  if (idx >= 0) db.data.leads[idx] = lead;
+  else db.data.leads.push(lead);
   db.write();
 }
 
@@ -48,6 +54,17 @@ async function sendReply(chatId, text) {
   });
 }
 async function sendToPhone(phone, text) { await sendReply(`${phone}@c.us`, text); }
+
+// ── Reminder scheduler (runs every minute) ────────────────────────────────────
+cron.schedule('* * * * *', async () => {
+  const now = Date.now();
+  const due = db.data.reminders.filter(r => !r.sent && r.remindAt <= now);
+  for (const r of due) {
+    try { await sendReply(r.chatId, r.message); r.sent = true; }
+    catch (e) { console.error('Reminder failed:', e.message); }
+  }
+  if (due.length > 0) db.write();
+});
 
 // ── Tools ─────────────────────────────────────────────────────────────────────
 const TOOLS = {
@@ -72,35 +89,142 @@ const TOOLS = {
       if (customerPhone) msg += `טלפון: ${customerPhone}\n`;
       msg += `מזהה: ${chatId}`;
       if (h.manager_phone) { try { await sendToPhone(h.manager_phone, msg); } catch {} }
-      return `מעולה! ${h.manager_name || 'הנציג'} יחזור אליך בהקדם 😊`;
+      return `מעולה! ${h.manager_name || 'הנציג'} יחזור אליך בהקדם 😊\n\nבינתיים אפשר לראות את כל הפרטים ולרכוש כאן:\n${LANDING_PAGE}`;
     },
   },
+
   save_lead: {
     schema: {
       name: 'save_lead',
-      description: 'שמור ליד של לקוח מתעניין.',
+      description: 'שמור או עדכן ליד. קרא אחרי שאספת מידע על הלקוח.',
       input_schema: {
         type: 'object',
         properties: {
           chat_id:       { type: 'string', description: 'filled by framework' },
           name:          { type: 'string' },
           phone:         { type: 'string' },
-          interestLevel: { type: 'string', enum: ['חם','פושר','קר'] },
+          interestLevel: { type: 'string', enum: ['חם','פושר','קר'], description: 'חם=רוצה לקנות עכשיו, פושר=מתעניין, קר=סקרן בלבד' },
           planInterest:  { type: 'string', enum: ['297','1497','לא ברור'] },
+          notes:         { type: 'string', description: 'הערות קצרות — מה הדאגה שלו, כמה זמן עד גיוס' },
         },
+        required: ['chat_id', 'interestLevel'],
+      },
+    },
+    async fn({ chatId, name = '', phone = '', interestLevel = '', planInterest = 'לא ברור', notes = '' }) {
+      saveLead(chatId, name, phone, interestLevel, planInterest, notes);
+      return 'ליד נשמר';
+    },
+  },
+
+  schedule_reminder: {
+    schema: {
+      name: 'schedule_reminder',
+      description: 'קבע תזכורת — הבוט ישלח ללקוח הודעה בזמן שצוין.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          chat_id:       { type: 'string', description: 'filled by framework' },
+          delay_minutes: { type: 'number', description: 'דקות מעכשיו. 60=שעה, 1440=מחר, 10080=שבוע' },
+          message:       { type: 'string', description: 'הטקסט שישלח ללקוח' },
+        },
+        required: ['chat_id', 'delay_minutes', 'message'],
+      },
+    },
+    async fn({ chatId, delay_minutes, message }) {
+      const remindAt = Date.now() + delay_minutes * 60 * 1000;
+      const id = `rem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      db.data.reminders.push({ id, chatId, remindAt, message, sent: false, createdAt: new Date().toISOString() });
+      db.write();
+      const formatted = new Date(remindAt).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' });
+      return `תזכורת נקבעה ל-${formatted}`;
+    },
+  },
+
+  list_reminders: {
+    schema: {
+      name: 'list_reminders',
+      description: 'הצג תזכורות ממתינות של הלקוח.',
+      input_schema: {
+        type: 'object',
+        properties: { chat_id: { type: 'string', description: 'filled by framework' } },
         required: ['chat_id'],
       },
     },
-    async fn({ chatId, name = '', phone = '', interestLevel = '', planInterest = '' }) {
-      saveLead(chatId, name, phone, interestLevel, planInterest);
-      return 'ליד נשמר';
+    async fn({ chatId }) {
+      const pending = db.data.reminders.filter(r => r.chatId === chatId && !r.sent);
+      if (!pending.length) return 'אין תזכורות ממתינות.';
+      return pending.map((r, i) => {
+        const d = new Date(r.remindAt).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem', dateStyle: 'short', timeStyle: 'short' });
+        return `${i + 1}. ${d}: ${r.message}`;
+      }).join('\n');
+    },
+  },
+
+  cancel_reminder: {
+    schema: {
+      name: 'cancel_reminder',
+      description: 'בטל תזכורת ממתינה.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          chat_id:         { type: 'string', description: 'filled by framework' },
+          reminder_index:  { type: 'number', description: 'מספר התזכורת (1=ראשונה)' },
+        },
+        required: ['chat_id', 'reminder_index'],
+      },
+    },
+    async fn({ chatId, reminder_index }) {
+      const pending = db.data.reminders.filter(r => r.chatId === chatId && !r.sent);
+      const target = pending[reminder_index - 1];
+      if (!target) return 'לא נמצאה תזכורת.';
+      target.sent = true;
+      db.write();
+      return 'התזכורת בוטלה.';
+    },
+  },
+
+  send_catalog: {
+    schema: {
+      name: 'send_catalog',
+      description: 'שלח קטלוג מחירים מפורט עם קישור לרכישה. קרא כשלקוח שואל על מחירים או מה כולל כל תוכנית.',
+      input_schema: {
+        type: 'object',
+        properties: { chat_id: { type: 'string', description: 'filled by framework' } },
+        required: ['chat_id'],
+      },
+    },
+    async fn({ chatId }) {
+      const catalog =
+`📋 *תוכניות הכנה טיל*
+
+━━━━━━━━━━━━━━━━━━
+🎯 *תוכנית בסיס — 297₪*
+✅ גישה מלאה לכל תוכן האפליקציה
+✅ מפת דרך מצו ראשון עד גיוס
+✅ תרגול דפ"ר ועברית — מאות שאלות
+✅ תוכנית כושר 12 שבועות מובנים
+✅ הכנה מנטלית וכלים לחוסן נפשי
+✅ מדריך יחידות, פרופיל רפואי, צ'קליסט
+
+━━━━━━━━━━━━━━━━━━
+⭐ *תוכנית מלאה — 1,497₪*
+✅ כל מה שבתוכנית הבסיס
+✅ ליווי אישי צמוד
+✅ שיחות טלפון / זום
+✅ בניית תוכנית אישית מותאמת
+
+━━━━━━━━━━━━━━━━━━
+💳 *לרכישה ומידע נוסף:*
+${LANDING_PAGE}`;
+      await sendReply(chatId, catalog);
+      return 'קטלוג נשלח';
     },
   },
 };
 
 // ── Prompt ────────────────────────────────────────────────────────────────────
 function buildPrompt() {
-  const { identity, scope, knowledge, extras = {}, handoff } = SPEC;
+  const { identity, scope, knowledge, extras = {} } = SPEC;
   const kb = knowledge.kb_sections;
   const toolList = Object.entries(TOOLS)
     .map(([n, t]) => `- \`${n}\`: ${t.schema.description}`).join('\n');
@@ -115,6 +239,7 @@ ${kb.offerings}
 מחירים: ${kb.pricing}
 מדיניות: ${kb.policies}
 שאלות נפוצות: ${kb.faq}
+קישור לרכישה: ${LANDING_PAGE}
 
 ## שעות פעילות
 ${kb.hours}
@@ -124,15 +249,33 @@ ${kb.hours}
 כן: ${scope.in_scope.join(', ')}
 לא: "${scope.out_of_scope_response}"
 
+## זיהוי שלב הלקוח
+שאל שאלות מסייעות כדי להבין את הלקוח ולסווג אותו:
+- "כמה זמן עד הגיוס שלך?"
+- "מה מדאיג אותך הכי הרבה לגבי הגיוס?"
+קרא ל-save_lead עם הפרטים:
+"חם" = שאל על מחיר / הגיוס בקרוב / רוצה לקנות
+"פושר" = מתעניין אבל עוד לא בשל
+"קר" = רק סקרן, גיוס רחוק
+
+## קטלוג ומחירים
+כשלקוח שואל על מחירים, תוכניות, או "מה כולל" — קרא ל-send_catalog.
+תמיד כלול את ${LANDING_PAGE} כשמדברים על רכישה.
+
+## תזכורות
+אם לקוח אומר "תזכיר לי", "אחשוב על זה", "אחזור" — הצע תזכורת:
+"רוצה שאזכיר לך בעוד שעה / מחר / שבוע?"
+וקרא ל-schedule_reminder.
+
 ## כלים
 ${toolList}
 
-כשלקוח רוצה לקנות/להירשם/לדבר עם נציג — קרא מיד ל-\`request_human_handoff\`.`.trim();
+כשלקוח רוצה לקנות/להירשם/לדבר עם נציג — קרא מיד ל-request_human_handoff.`.trim();
 }
 
 // ── Agent ─────────────────────────────────────────────────────────────────────
 const client = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
-const INJECT = new Set(['request_human_handoff', 'save_lead']);
+const INJECT = new Set(['request_human_handoff','save_lead','schedule_reminder','list_reminders','cancel_reminder','send_catalog']);
 
 async function handleMessage(chatId, text) {
   const history = getHistory(chatId);
@@ -167,10 +310,10 @@ async function handleMessage(chatId, text) {
 // ── Business hours ────────────────────────────────────────────────────────────
 function isBusinessHours() {
   const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jerusalem' }));
-  const day = now.getDay(); // 0=Sun, 5=Fri, 6=Sat
+  const day = now.getDay();
   if (day === 5 || day === 6) return false;
   const mins = now.getHours() * 60 + now.getMinutes();
-  return mins >= 480 && mins <= 1260; // 08:00–21:00
+  return mins >= 480 && mins <= 1260;
 }
 
 // ── Server ────────────────────────────────────────────────────────────────────
