@@ -24,9 +24,10 @@ const LANDING_PAGE       = 'https://hachana-til-landing.vercel.app';
 
 // ── Database ──────────────────────────────────────────────────────────────────
 mkdirSync(dirname(DB_PATH), { recursive: true });
-const db = new Low(new JSONFile(DB_PATH), { conversations: [], processed: [], leads: [], reminders: [] });
+const db = new Low(new JSONFile(DB_PATH), { conversations: [], processed: [], leads: [], reminders: [], drip_started: [] });
 await db.read();
-if (!db.data.reminders) { db.data.reminders = []; await db.write(); }
+if (!db.data.reminders)    { db.data.reminders    = []; await db.write(); }
+if (!db.data.drip_started) { db.data.drip_started = []; await db.write(); }
 
 function isProcessed(id) { return db.data.processed.includes(id); }
 function markProcessed(id) { db.data.processed.push(id); db.write(); }
@@ -44,6 +45,37 @@ function saveLead(chatId, name, phone, interestLevel, planInterest, notes = '') 
   if (idx >= 0) db.data.leads[idx] = lead;
   else db.data.leads.push(lead);
   db.write();
+}
+
+function isFirstContact(chatId) {
+  return !db.data.conversations.some(r => r.chatId === chatId);
+}
+function hasDripStarted(chatId) {
+  return db.data.drip_started.includes(chatId);
+}
+function markDripStarted(chatId) {
+  if (!hasDripStarted(chatId)) { db.data.drip_started.push(chatId); db.write(); }
+}
+function scheduleDrip(chatId) {
+  if (hasDripStarted(chatId)) return;
+  const now = Date.now();
+  const steps = [
+    { h: 24,  msg: `היי! 👋 קראת את המדריך?\n\nרוב האנשים מופתעים מטעות #1 — חוסר הכנה מנטלית.\nכי כולם חושבים שגיבוש = כושר.\nאבל 90% מהנשירה היא בגלל הראש, לא הגוף.\n\nבקורס בניתי חלק שלם של כלים מנטליים מ-15 שנות הדרכה. רוצה לשמוע עוד? תגיב/י *כן* 👇` },
+    { h: 48,  msg: `עוד משהו שחשוב שתדע/י 💡\n\nדפ"ר זה חצי מהציון ברוב היחידות.\nציון נמוך = דלתות סגורות — לא משנה כמה חזק/ה את/ה.\n\nבקורס: 200+ שאלות דפ"ר בכל הנושאים, כל שאלה עם הסבר מפורט.\n\n👉 להצטרפות: ${LANDING_PAGE}` },
+    { h: 96,  msg: `היי, שאלה קצרה ⏱️\n\nמתי הגיוס שלך?\n\nא. בחודשים הקרובים\nב. עוד חצי שנה\nג. עוד לא יודע/ת\n\nתגיב/י עם א, ב, או ג — אשלח לך את הטיפ הכי רלוונטי 🎯` },
+    { h: 120, msg: `הודעה אחרונה ממני 🙏\n\nבניתי את הכנה טיל כי רציתי שלכל מתגייס/ת יהיה את מה שלמדתי ב-30 שנות שירות.\n\nאם יש שאלות — על הגיוס, הגיבוש, ההכנה — אני כאן. ❤️\n\n📌 בסיס 297₪: ${LANDING_PAGE}\n⭐ ליווי VIP 1,497₪: ${LANDING_PAGE}\n\nפרח — הכנה טיל 🚀` },
+  ];
+  for (const s of steps) {
+    db.data.reminders.push({
+      id: `drip_${chatId}_${s.h}`,
+      chatId, remindAt: now + s.h * 3600000,
+      message: s.msg, sent: false,
+      createdAt: new Date().toISOString(),
+    });
+  }
+  markDripStarted(chatId);
+  db.write();
+  console.log(`📅 רצף 5 ימים תוזמן → ${chatId}`);
 }
 
 // ── WhatsApp ──────────────────────────────────────────────────────────────────
@@ -338,6 +370,12 @@ app.post('/webhook/green-api', async (req, res) => {
     return res.json({ ok: true });
   }
   try {
+    // משתמש חדש — תפריט פתיחה + הפעלת רצף 5 ימים
+    const firstContact = isFirstContact(chatId);
+    if (firstContact && SPEC.opening_flow?.greeting) {
+      await sendReply(chatId, SPEC.opening_flow.greeting);
+      scheduleDrip(chatId);
+    }
     const reply = await handleMessage(chatId, text);
     await sendReply(chatId, reply);
   } catch (e) { console.error(e); }
